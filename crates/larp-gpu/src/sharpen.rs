@@ -72,6 +72,13 @@ pub fn strength() -> f32 {
     f32::from_bits(ASKED.load(Relaxed))
 }
 
+/// Whether the extra DLSS sharpening pass is safe at this render scale.
+/// Performance and Ultra Performance reconstruct water and other thin masks
+/// from very few pixels; sharpening those boundaries produces coloured halos.
+pub(crate) fn allowed_for_scale(render: [u32; 2], upscale: [u32; 2]) -> bool {
+    render[0].saturating_mul(2) > upscale[0] || render[1].saturating_mul(2) > upscale[1]
+}
+
 const NIS_MAIN: &str = include_str!("nis/NIS_Main.hlsl");
 const NIS_SCALER: &str = include_str!("nis/NIS_Scaler.h");
 
@@ -397,11 +404,18 @@ fn usable(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
 /// (`hdr`, the context's FFX_HDR) or not: where a strength is asked, the
 /// pass is recorded behind it (module comment), and the title's state is
 /// set again by its next draw or dispatch.
-pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *mut c_void, hdr: bool) {
+pub(crate) fn record(
+    list: &HostList,
+    state: &mut crate::draw::State,
+    output: *mut c_void,
+    hdr: bool,
+    render: [u32; 2],
+    upscale: [u32; 2],
+) {
     LAST_DLSS.store(crate::frame::current().max(1), Relaxed);
     HDR.store(hdr, Relaxed);
     let strength = strength();
-    if strength <= 0.0 || GIVEN_UP.get().is_some() {
+    if strength <= 0.0 || GIVEN_UP.get().is_some() || !allowed_for_scale(render, upscale) {
         return;
     }
     // SAFETY: the host texture of the title's output, alive while the
@@ -502,4 +516,16 @@ pub(crate) fn report(frames: f64) {
         MADE.load(Relaxed),
         GIVEN_UP.get().map_or(String::new(), |why| format!("; given up: {why}")),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::allowed_for_scale;
+
+    #[test]
+    fn extra_sharpening_is_disabled_at_performance_scales() {
+        assert!(allowed_for_scale([1280, 720], [1920, 1080]));
+        assert!(!allowed_for_scale([960, 540], [1920, 1080]));
+        assert!(!allowed_for_scale([640, 360], [1920, 1080]));
+    }
 }
