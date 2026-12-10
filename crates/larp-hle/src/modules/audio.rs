@@ -231,9 +231,7 @@ fn heap_free(ptr: *mut u8) {
 }
 
 
-/// An opt-in `LARP_*` switch: set (`1`, `on`, `true`) means on; unset, `0`,
-/// `off` or `false` means off.
-fn env_switch_on(name: &str) -> bool {
+fn env_switch_on_or(name: &str, default: bool) -> bool {
     match std::env::var(name) {
         Ok(v) => {
             let v = v.trim();
@@ -242,7 +240,7 @@ fn env_switch_on(name: &str) -> bool {
                 && !v.eq_ignore_ascii_case("off")
                 && !v.eq_ignore_ascii_case("false")
         }
-        Err(_) => false,
+        Err(_) => default,
     }
 }
 
@@ -262,19 +260,46 @@ fn env_switch_on_value(var: Option<&str>) -> bool {
 }
 
 /// Whether APU heap blocks stay in the process's working set
-/// (`LARP_AUDIO_LOCK=1`: yes). The title's XMA input and rings live on this
+/// (`LARP_AUDIO_LOCK=1`: yes; `0`/`off`: no). The title's XMA input and rings live on this
 /// heap; when a long session has paged most of larp's committed memory out,
 /// a burst of new voices (a camera move) waits on those pages and the mixer
 /// misses its deadline, which is heard as crackle. Locking the heap keeps
-/// those pages resident. Off until asked; at most 1 GiB is locked.
+/// those pages resident. At most 1 GiB is locked.
 fn audio_lock() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| env_switch_on("LARP_AUDIO_LOCK"))
+    *ON.get_or_init(|| env_switch_on_or("LARP_AUDIO_LOCK", true))
 }
 
 /// Locked APU heap bytes so far (`LARP_AUDIO_LOCK`).
 static AUDIO_LOCKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 const AUDIO_LOCK_CAP: usize = 1 << 30;
+
+/// Reserves `size` bytes of the process-wide working-set budget without
+/// allowing concurrent APU allocations to pass the cap together.
+fn reserve_audio_lock(size: usize) -> bool {
+    let mut held = AUDIO_LOCKED.load(std::sync::atomic::Ordering::Relaxed);
+    loop {
+        let Some(next) = held.checked_add(size) else {
+            return false;
+        };
+        if next > AUDIO_LOCK_CAP {
+            return false;
+        }
+        match AUDIO_LOCKED.compare_exchange_weak(
+            held,
+            next,
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+        ) {
+            Ok(_) => return true,
+            Err(observed) => held = observed,
+        }
+    }
+}
+
+fn release_audio_lock(size: usize) {
+    AUDIO_LOCKED.fetch_sub(size, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// Holds a newly allocated APU heap block in the working set; false if the
 /// switch is off, the cap is full, or Windows refused.
@@ -282,8 +307,8 @@ fn lock_audio_pages(ptr: *mut u8, size: usize) -> bool {
     if !audio_lock() || size == 0 {
         return false;
     }
-    let held = AUDIO_LOCKED.load(std::sync::atomic::Ordering::Relaxed);
-    if held.saturating_add(size) > AUDIO_LOCK_CAP {
+    if !reserve_audio_lock(size) {
+        let held = AUDIO_LOCKED.load(std::sync::atomic::Ordering::Relaxed);
         tracing::warn!(size, held, "audio heap block not locked: 1 GiB cap");
         return false;
     }
@@ -308,7 +333,6 @@ fn lock_audio_pages(ptr: *mut u8, size: usize) -> bool {
         // SAFETY: a heap block we just allocated, of `size` bytes.
         let ok = unsafe { VirtualLock(ptr.cast(), size) } != 0;
         if ok {
-            AUDIO_LOCKED.fetch_add(size, std::sync::atomic::Ordering::Relaxed);
             if size >= 1 << 20 {
                 tracing::info!(
                     mb = size >> 20,
@@ -316,6 +340,7 @@ fn lock_audio_pages(ptr: *mut u8, size: usize) -> bool {
                 );
             }
         } else {
+            release_audio_lock(size);
             tracing::warn!(size, "VirtualLock of an audio heap block was refused");
         }
         ok
@@ -323,6 +348,7 @@ fn lock_audio_pages(ptr: *mut u8, size: usize) -> bool {
     #[cfg(not(windows))]
     {
         let _ = ptr;
+        release_audio_lock(size);
         false
     }
 }
@@ -333,7 +359,7 @@ fn unlock_audio_pages(ptr: *mut u8, size: usize) {
         use windows_sys::Win32::System::Memory::VirtualUnlock;
         // SAFETY: a block `lock_audio_pages` held with VirtualLock.
         unsafe { VirtualUnlock(ptr.cast(), size) };
-        AUDIO_LOCKED.fetch_sub(size, std::sync::atomic::Ordering::Relaxed);
+        release_audio_lock(size);
     }
     #[cfg(not(windows))]
     {
@@ -1695,7 +1721,7 @@ mod tests {
     }
 
     #[test]
-    fn audio_lock_is_off_until_asked() {
+    fn audio_lock_switch_values_keep_explicit_off_values_off() {
         assert!(!env_switch_on_value(None));
         assert!(!env_switch_on_value(Some("")));
         assert!(!env_switch_on_value(Some("0")));
@@ -1704,6 +1730,16 @@ mod tests {
         assert!(env_switch_on_value(Some("1")));
         assert!(env_switch_on_value(Some("on")));
         assert!(env_switch_on_value(Some("TRUE")));
+    }
+
+    #[test]
+    fn audio_lock_reservation_is_atomic_and_respects_the_cap() {
+        AUDIO_LOCKED.store(AUDIO_LOCK_CAP - 8, std::sync::atomic::Ordering::Relaxed);
+        assert!(reserve_audio_lock(8));
+        assert!(!reserve_audio_lock(1));
+        release_audio_lock(8);
+        assert_eq!(AUDIO_LOCKED.load(std::sync::atomic::Ordering::Relaxed), AUDIO_LOCK_CAP - 8);
+        AUDIO_LOCKED.store(0, std::sync::atomic::Ordering::Relaxed);
     }
 
     #[test]
