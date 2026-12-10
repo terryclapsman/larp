@@ -901,8 +901,7 @@ impl Views {
     /// without a resource (0: all).
     fn entry_kept(&mut self, view: View, cap: usize) -> [u32; 2] {
         let ownerless = view.resources() == [0, 0] && matches!(view, View::Constant(..) | View::Placed(..));
-        let fresh = !self.index.contains_key(&view);
-        let words = self.entry_made(view);
+        let (words, fresh) = self.entry_made(view);
         if ownerless && fresh {
             self.ownerless.push_back((words[0], words[1]));
             while cap != 0 && self.ownerless.len() > cap {
@@ -934,9 +933,9 @@ impl Views {
         self.free.push(i);
     }
 
-    fn entry_made(&mut self, view: View) -> [u32; 2] {
+    fn entry_made(&mut self, view: View) -> ([u32; 2], bool) {
         let i = match self.index.get(&view) {
-            Some(&i) => i,
+            Some(&i) => return ([i, self.list[i as usize].1], false),
             None => {
                 let i = match self.free.pop() {
                     Some(i) => {
@@ -955,7 +954,7 @@ impl Views {
                 i
             }
         };
-        [i, self.list[i as usize].1]
+        ([i, self.list[i as usize].1], true)
     }
 }
 
@@ -1931,7 +1930,7 @@ static FUNCTIONS: Table<24> = {
 
 #[cfg(test)]
 mod tests {
-    use super::{SHAPES, due, fill_text, normalize_placed_desc, shape_of};
+    use super::{SHAPES, View, Views, due, fill_text, normalize_placed_desc, shape_of};
 
     #[test]
     fn fill_line_is_due_once_per_interval() {
@@ -1951,6 +1950,24 @@ mod tests {
         assert!(full.ends_with("since the last line: 42"), "{full}");
         let empty = fill_text(0, 0, 0, 0);
         assert!(empty.contains("(0.0%)") && empty.contains("(no cap)"), "{empty}");
+    }
+
+    #[test]
+    fn entry_made_reports_new_entries_without_a_second_tree_lookup() {
+        let mut views = Views {
+            list: Vec::new(),
+            index: std::collections::BTreeMap::new(),
+            by_resource: std::collections::BTreeMap::new(),
+            free: Vec::new(),
+            ownerless: std::collections::VecDeque::new(),
+            shapes: 0,
+        };
+        let view = View::Constant(0x1000, 256);
+        let (first, fresh) = views.entry_made(view.clone());
+        assert!(fresh);
+        let (second, fresh) = views.entry_made(view);
+        assert!(!fresh);
+        assert_eq!(first, second);
     }
 
     #[test]
